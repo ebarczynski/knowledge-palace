@@ -67,6 +67,10 @@ def test_legacy_sources_directories_table_is_still_accepted(tmp_path: Path):
         ("[search]\nmin_similarity = 1.5\n", "min_similarity must be a cosine value"),
         ('[search]\nmin_similarity = "high"\n', "min_similarity must be a cosine value"),
         ("[search]\nhybrid_weight_vector = -0.1\n", "non-negative number"),
+        ("[search]\nef_search = 0\n", "ef_search must be an integer"),
+        ("[search]\nef_search = 2000\n", "ef_search must be an integer"),
+        ("[reranker]\ncandidates = 0\n", "candidates must be an integer"),
+        ("[reranker]\nstage1_min_similarity = 2.0\n", "stage1_min_similarity must be in"),
         ("[api]\nport = 70000\n", "port must be a valid port"),
     ],
 )

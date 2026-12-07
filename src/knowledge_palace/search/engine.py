@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +14,9 @@ from sqlalchemy import text as sql_text
 from ..config import SEARCH_MODES, Config
 from ..db import session_context
 from ..embedding.service import EmbeddingService
+from ..retrieval.reranker import CrossEncoderReranker
+
+logger = logging.getLogger(__name__)
 
 #: Largest ``limit`` any caller may ask for; keeps one request from pulling the whole index.
 MAX_LIMIT = 100
@@ -92,6 +97,28 @@ def _build_provenance(row, doc_metadata: dict) -> dict:
 
 
 @dataclass
+class PassageChunk:
+    """A single chunk returned when reading a passage window from a document."""
+
+    chunk_id: str
+    chunk_index: int
+    content: str
+
+
+@dataclass
+class PassageWindow:
+    """Contiguous chunks around a target ``chunk_index`` within one document."""
+
+    document_id: str
+    title: str
+    author: str | None
+    source: str
+    file_path: str | None
+    target_chunk_index: int
+    chunks: list[PassageChunk]
+
+
+@dataclass
 class SearchResults:
     """Collection of search results."""
 
@@ -145,7 +172,10 @@ class SearchEngine:
     def __init__(self, config: Config):
         self.config = config
         self.search_config = config.search
+        self.reranker_config = config.reranker
         self.embedding_service = EmbeddingService(config.embedding)
+        self.reranker = CrossEncoderReranker(config.reranker) if config.reranker.enabled else None
+        self._iterative_scan_supported = True
 
     @property
     def backend(self) -> str | None:
@@ -153,8 +183,10 @@ class SearchEngine:
         return self.embedding_service.backend
 
     async def warm_up(self) -> None:
-        """Load the embedding model now so the first request does not pay for it."""
+        """Load the embedding model (and optional reranker) now so the first request is fast."""
         await self.embedding_service.load()
+        if self.reranker is not None:
+            await self.reranker.load()
 
     # ------------------------------------------------------------------
     # Public API
@@ -195,6 +227,18 @@ class SearchEngine:
             return await self._semantic_search(query, limit, source_filter, tags, author)
         if mode == "keyword":
             return await self._keyword_search(query, limit, source_filter, tags, author)
+        if self.reranker is not None:
+            stage1_limit = min(max(self.reranker_config.candidates, limit), MAX_LIMIT)
+            stage1 = await self._hybrid_search(
+                query,
+                stage1_limit,
+                source_filter,
+                tags,
+                author,
+                min_similarity_override=self.reranker_config.stage1_min_similarity,
+            )
+            reranked = await self.reranker.rerank(query, stage1.results, limit=limit)
+            return SearchResults(results=reranked, total=len(reranked), mode="hybrid", query=query)
         return await self._hybrid_search(query, limit, source_filter, tags, author)
 
     async def retrieve_context(
@@ -240,35 +284,73 @@ class SearchEngine:
         per_search = min(max(limit * 3, 20), MAX_LIMIT)
         ranked_lists: list[list[SearchResult]] = []
         weights: list[float] = []
+        original_query_emb: list[float] | None = None
+        original_kw_ids: set[str] = set()
+
+        w_vec = self.search_config.hybrid_weight_vector
+        w_fts = self.search_config.hybrid_weight_fts
+        w_sum = w_vec + w_fts
+        vec_share = (w_vec / w_sum) if w_sum > 0 else 0.7
+        fts_share = (w_fts / w_sum) if w_sum > 0 else 0.3
 
         for i, variant in enumerate(variants):
-            # original query weighted 2x; expansions weighted 1x
+            # original query weighted 2x; expansions weighted 1x.
+            # Run semantic + keyword once per variant (instead of also running
+            # hybrid, which double-embeds every variant and triple-counts hits),
+            # using the same vector/FTS balance as hybrid search.
             weight = 2.0 if i == 0 else 1.0
-            for mode in ("keyword", "semantic", "hybrid"):
-                res = await self.search(
-                    variant,
-                    mode=mode,
-                    limit=per_search,
-                    source_filter=source_filter,
-                    author=author,
-                )
-                if res.results:
-                    ranked_lists.append(res.results)
-                    weights.append(weight)
+            variant_emb = await self.embedding_service.embed_query(variant)
+            if i == 0:
+                original_query_emb = variant_emb
+
+            stage1_floor = self.reranker_config.stage1_min_similarity if self.reranker is not None else None
+            sem = await self._semantic_search(
+                variant,
+                per_search,
+                source_filter,
+                tags=None,
+                author=author,
+                query_embedding=variant_emb,
+                min_similarity_override=stage1_floor,
+            )
+            if sem.results:
+                ranked_lists.append(sem.results)
+                weights.append(weight * vec_share)
+
+            kw = await self._keyword_search(variant, per_search, source_filter, tags=None, author=author)
+            if kw.results:
+                ranked_lists.append(kw.results)
+                weights.append(weight * fts_share)
+                if i == 0:
+                    original_kw_ids.update(r.chunk_id for r in kw.results)
 
         if not ranked_lists:
             return SearchResults(results=[], total=0, mode="context", query=query)
 
-        fused = fuse(ranked_lists, weights=weights)[:limit]
+        fused = fuse(ranked_lists, weights=weights)
 
-        # Post-fusion quality gate: semantic/hybrid legs are already gated by
-        # min_similarity, but keyword-leg hits enter without vector evidence.
-        # Since context() is the grounding tool for agents, require every hit
-        # to clear the same similarity bar — keyword-only matches for topics
-        # absent from the KB ("welding") must not sneak through.
+        if self.reranker is not None:
+            pool_size = min(max(self.reranker_config.candidates, limit), MAX_LIMIT)
+            # Still drop NULL-embedding chunks before reranking to match index invariants.
+            candidates = await self._drop_null_embeddings(fused[:pool_size])
+            reranked = await self.reranker.rerank(query, candidates, limit=limit)
+            return SearchResults(results=reranked, total=len(reranked), mode="context", query=query)
+
+        # Post-fusion quality gate applied *before* slicing to `limit` so
+        # filtered-out hits can be backfilled from lower ranks.
+        # Keyword-only hits for the original query (strict AND literal match)
+        # use a slightly relaxed semantic sanity floor so exact technical
+        # lookups are preserved while unrelated 1-word matches and NULL
+        # embeddings are still dropped.
         if self.search_config.min_similarity > 0:
-            fused = await self._gate_by_similarity(query, fused)
+            fused = await self._gate_by_similarity(
+                query,
+                fused[: max(limit * 3, 30)],
+                query_embedding=original_query_emb,
+                keyword_hit_ids=original_kw_ids,
+            )
 
+        fused = fused[:limit]
         return SearchResults(results=fused, total=len(fused), mode="context", query=query)
 
     async def find_similar(
@@ -292,6 +374,7 @@ class SearchEngine:
         query_embedding = await self.embedding_service.embed_query(text)
 
         async with session_context() as session:
+            await self._configure_hnsw(session, has_filters=False)
             rows = (await session.execute(
                 sql_text("""
                     SELECT
@@ -318,15 +401,91 @@ class SearchEngine:
             )).fetchall()
             return self._results(rows, "similar", text, score_attr="similarity")
 
+    async def get_passage_window(
+        self,
+        document_id: str,
+        chunk_index: int,
+        window: int = 1,
+    ) -> PassageWindow | None:
+        """Fetch contiguous chunks ``[chunk_index - window .. chunk_index + window]``.
+
+        Lets agents inspect the surrounding text of a search hit without
+        fetching the entire book. Returns ``None`` if the document does not
+        exist or has no chunks in that range.
+        """
+        if not isinstance(document_id, str) or not document_id.strip():
+            raise InvalidQueryError("document_id must be a non-empty UUID string")
+        try:
+            doc_uuid = str(uuid.UUID(document_id.strip()))
+        except ValueError as exc:
+            raise InvalidQueryError(f"document_id must be a valid UUID, got {document_id!r}") from exc
+
+        if isinstance(chunk_index, bool) or not isinstance(chunk_index, int) or chunk_index < 0:
+            raise InvalidQueryError(f"chunk_index must be a non-negative integer, got {chunk_index!r}")
+        if isinstance(window, bool) or not isinstance(window, int) or not 0 <= window <= 5:
+            raise InvalidQueryError(f"window must be an integer between 0 and 5, got {window!r}")
+
+        lo = max(0, chunk_index - window)
+        hi = chunk_index + window
+
+        async with session_context() as session:
+            rows = (await session.execute(
+                sql_text("""
+                    SELECT
+                        c.id AS chunk_id,
+                        c.chunk_index,
+                        c.content,
+                        d.id AS document_id,
+                        d.title,
+                        d.author,
+                        d.source,
+                        d.file_path
+                    FROM chunks c
+                    JOIN documents d ON c.document_id = d.id
+                    WHERE c.document_id = CAST(:doc_id AS uuid)
+                      AND c.chunk_index BETWEEN :lo AND :hi
+                    ORDER BY c.chunk_index ASC
+                """),
+                {"doc_id": doc_uuid, "lo": lo, "hi": hi},
+            )).fetchall()
+
+        if not rows:
+            return None
+
+        first = rows[0]
+        return PassageWindow(
+            document_id=str(first.document_id),
+            title=first.title,
+            author=first.author,
+            source=first.source,
+            file_path=first.file_path,
+            target_chunk_index=chunk_index,
+            chunks=[
+                PassageChunk(chunk_id=str(r.chunk_id), chunk_index=int(r.chunk_index), content=r.content)
+                for r in rows
+            ],
+        )
+
     # ------------------------------------------------------------------
     # Modes
     # ------------------------------------------------------------------
 
-    async def _semantic_search(self, query, limit, source_filter, tags, author) -> SearchResults:
+    async def _semantic_search(
+        self,
+        query,
+        limit,
+        source_filter,
+        tags,
+        author,
+        *,
+        query_embedding: list[float] | None = None,
+        min_similarity_override: float | None = None,
+    ) -> SearchResults:
         """Vector similarity search using pgvector."""
-        query_embedding = await self.embedding_service.embed_query(query)
+        if query_embedding is None:
+            query_embedding = await self.embedding_service.embed_query(query)
         filters, filter_params = self._build_filters(source_filter, tags, author)
-        gate_sql, gate_params = self._similarity_gate()
+        gate_sql, gate_params = self._similarity_gate(min_similarity_override)
 
         # Every interpolated fragment is a constant chosen in this module; all
         # caller-supplied values travel as bound parameters.
@@ -354,6 +513,7 @@ class SearchEngine:
         """)  # noqa: S608
 
         async with session_context() as session:
+            await self._configure_hnsw(session, has_filters=bool(filters))
             rows = (await session.execute(
                 sql,
                 {"embedding": str(query_embedding), "limit": limit, **gate_params, **filter_params},
@@ -380,7 +540,8 @@ class SearchEngine:
                         d.file_path,
                         d.calibre_id,
                         ts_rank_cd(
-                            c.content_tsvector,
+                            setweight(to_tsvector('english', d.title), 'A')
+                            || setweight(c.content_tsvector, 'C'),
                             plainto_tsquery('english', :query)
                         ) AS score,
                         ts_headline(
@@ -400,11 +561,20 @@ class SearchEngine:
             )).fetchall()
             return self._results(rows, "keyword", query, highlight_attr="highlights")
 
-    async def _hybrid_search(self, query, limit, source_filter, tags, author) -> SearchResults:
+    async def _hybrid_search(
+        self,
+        query,
+        limit,
+        source_filter,
+        tags,
+        author,
+        *,
+        min_similarity_override: float | None = None,
+    ) -> SearchResults:
         """Hybrid search using Reciprocal Rank Fusion (RRF)."""
         query_embedding = await self.embedding_service.embed_query(query)
         filters, filter_params = self._build_filters(source_filter, tags, author)
-        gate_sql, gate_params = self._similarity_gate()
+        gate_sql, gate_params = self._similarity_gate(min_similarity_override)
 
         # Each leg is ranked 1..N; the fused score is
         #   w_v / (k + rank_v) + w_f / (k + rank_f)
@@ -428,21 +598,17 @@ class SearchEngine:
                 SELECT
                     c.id AS chunk_id,
                     ts_rank_cd(
-                        c.content_tsvector,
+                        setweight(to_tsvector('english', d.title), 'A')
+                        || setweight(c.content_tsvector, 'C'),
                         plainto_tsquery('english', :query)
                     ) AS rank_score,
                     ROW_NUMBER() OVER (
                         ORDER BY ts_rank_cd(
-                            c.content_tsvector,
+                            setweight(to_tsvector('english', d.title), 'A')
+                            || setweight(c.content_tsvector, 'C'),
                             plainto_tsquery('english', :query)
                         ) DESC
-                    ) AS rank_f,
-                    ts_headline(
-                        'english',
-                        c.content,
-                        plainto_tsquery('english', :query),
-                        'MaxFragments=3, MinWords=5, MaxWords=20'
-                    ) AS highlights
+                    ) AS rank_f
                 FROM chunks c
                 JOIN documents d ON c.document_id = d.id
                 WHERE c.content_tsvector @@ plainto_tsquery('english', :query)
@@ -457,7 +623,7 @@ class SearchEngine:
                         :weight_vector * COALESCE(1.0 / ({RRF_K} + v.rank_v), 0) +
                         :weight_fts * COALESCE(1.0 / ({RRF_K} + f.rank_f), 0)
                     ) AS rrf_score,
-                    f.highlights
+                    (f.chunk_id IS NOT NULL) AS matched_fts
                 FROM vector_results v
                 FULL OUTER JOIN fts_results f ON v.chunk_id = f.chunk_id
                 ORDER BY rrf_score DESC
@@ -466,7 +632,15 @@ class SearchEngine:
             SELECT
                 rrf.chunk_id,
                 rrf.rrf_score,
-                rrf.highlights,
+                CASE
+                    WHEN rrf.matched_fts THEN ts_headline(
+                        'english',
+                        c.content,
+                        plainto_tsquery('english', :query),
+                        'MaxFragments=3, MinWords=5, MaxWords=20'
+                    )
+                    ELSE NULL
+                END AS highlights,
                 c.content,
                 c.document_id,
                 c.chunk_index,
@@ -484,6 +658,7 @@ class SearchEngine:
         """)  # noqa: S608
 
         async with session_context() as session:
+            await self._configure_hnsw(session, has_filters=bool(filters))
             rows = (await session.execute(
                 sql,
                 {
@@ -498,18 +673,44 @@ class SearchEngine:
             )).fetchall()
             return self._results(rows, "hybrid", query, score_attr="rrf_score", highlight_attr="highlights")
 
+    async def _configure_hnsw(self, session, *, has_filters: bool) -> None:
+        """Apply per-transaction pgvector HNSW query settings.
+
+        ``ef_search`` widens the ANN beam for higher recall; ``iterative_scan``
+        (pgvector >= 0.8) lets filtered queries keep scanning past global
+        neighbors that fail ``author`` / ``source`` / ``tags`` predicates.
+        Wrapped in a savepoint so older pgvector builds degrade gracefully.
+        """
+        ef = int(self.search_config.ef_search)
+        await session.execute(sql_text(f"SET LOCAL hnsw.ef_search = {ef}"))
+        if has_filters and self._iterative_scan_supported:
+            try:
+                async with session.begin_nested():
+                    await session.execute(sql_text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
+            except Exception as exc:  # noqa: BLE001 - pgvector < 0.8 does not define iterative_scan
+                self._iterative_scan_supported = False
+                logger.debug("pgvector iterative_scan unavailable, disabling: %s", exc)
+
     async def _gate_by_similarity(
-        self, query: str, results: list[SearchResult]
+        self,
+        query: str,
+        results: list[SearchResult],
+        *,
+        query_embedding: list[float] | None = None,
+        keyword_hit_ids: set[str] | None = None,
     ) -> list[SearchResult]:
         """Drop results whose chunk embedding is below ``min_similarity``.
 
         Keyword-only results carry no similarity score; this fetches their
         embeddings in one query and computes cosine against the query. A chunk
         without an embedding has no evidence either way and is dropped.
+        Original-query literal keyword matches (strict AND over all query terms)
+        use a relaxed semantic floor so high-precision lexical lookups survive
+        while unrelated single-word matches are still suppressed.
         """
         if not results:
             return results
-        q_emb = await self.embedding_service.embed_query(query)
+        q_emb = query_embedding if query_embedding is not None else await self.embedding_service.embed_query(query)
         async with session_context() as session:
             rows = (await session.execute(
                 sql_text(
@@ -520,22 +721,40 @@ class SearchEngine:
             )).fetchall()
         sims = {r[0]: r[1] for r in rows}
         floor = self.search_config.min_similarity
-        return [
-            r for r in results
-            if sims.get(r.chunk_id) is not None and float(sims[r.chunk_id]) >= floor
-        ]
+        kw_floor = max(0.0, floor - 0.12)
+        kw_ids = keyword_hit_ids or set()
+        kept: list[SearchResult] = []
+        for r in results:
+            sim = sims.get(r.chunk_id)
+            if sim is None:
+                continue
+            threshold = kw_floor if r.chunk_id in kw_ids else floor
+            if float(sim) >= threshold:
+                kept.append(r)
+        return kept
+
+    async def _drop_null_embeddings(self, results: list[SearchResult]) -> list[SearchResult]:
+        if not results:
+            return results
+        async with session_context() as session:
+            rows = (await session.execute(
+                sql_text("SELECT id::text FROM chunks WHERE id = ANY(CAST(:ids AS uuid[])) AND embedding IS NOT NULL"),
+                {"ids": [r.chunk_id for r in results]},
+            )).scalars().all()
+        valid = set(rows)
+        return [r for r in results if r.chunk_id in valid]
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
 
-    def _similarity_gate(self) -> tuple[str, dict]:
+    def _similarity_gate(self, floor_override: float | None = None) -> tuple[str, dict]:
         """The SQL enforcing ``min_similarity``; empty when the floor is disabled.
 
         ``min_similarity <= 0`` means "no floor": adding ``>= 0`` instead would
         still hide chunks whose cosine is negative.
         """
-        floor = self.search_config.min_similarity
+        floor = self.search_config.min_similarity if floor_override is None else floor_override
         if floor <= 0:
             return "", {}
         return "AND 1 - (c.embedding <=> :embedding) >= :min_sim", {"min_sim": floor}
@@ -621,6 +840,6 @@ def check_optional_text(value: object, name: str) -> str | None:
 
 
 __all__ = [
-    "InvalidQueryError", "MAX_LIMIT", "SearchEngine", "SearchResult", "SearchResults",
-    "check_limit", "check_optional_text", "check_source",
+    "InvalidQueryError", "MAX_LIMIT", "PassageChunk", "PassageWindow", "SearchEngine", "SearchResult",
+    "SearchResults", "check_limit", "check_optional_text", "check_source",
 ]

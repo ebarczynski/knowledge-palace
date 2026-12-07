@@ -8,8 +8,10 @@ eyes (status lines, tracebacks) must go to stderr. The tools share one
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import re
 from typing import Any
 
 from mcp.server import Server
@@ -20,20 +22,37 @@ from mcp.types import TextContent, Tool
 
 from .. import __version__
 from ..config import Config
-from ..db import create_tables, init_db
-from ..search.engine import MAX_QUERY_CHARS, MAX_SIMILAR_CHARS, InvalidQueryError, SearchEngine, SearchResults
+from ..db import close_db, create_tables, init_db
+from ..search.engine import (
+    MAX_QUERY_CHARS,
+    MAX_SIMILAR_CHARS,
+    InvalidQueryError,
+    PassageWindow,
+    SearchEngine,
+    SearchResults,
+)
 
 logger = logging.getLogger(__name__)
 
 #: Characters of each chunk that ``search``/``similar`` return unless told otherwise.
-DEFAULT_MAX_CHARS = 500
+#: 0 returns whole chunks (~512 tokens / ~2,200 chars median); clipping to 500
+#: chars hid 82% of retrieved answers in passage-level evaluation.
+DEFAULT_MAX_CHARS = 0
 #: Upper bound for the ``max_chars`` argument.
 MAX_OUTPUT_CHARS = 20_000
+#: Maximum neighboring chunks fetched on each side by ``read_passage``.
+MAX_PASSAGE_WINDOW = 5
 
 # What ``score`` means per mode; it is not comparable across modes.
 _SCORE_LABEL = {"semantic": "cosine", "similar": "cosine", "keyword": "text rank", "hybrid": "rrf"}
 
 _OBJECT = "object"
+_WORD_RE = re.compile(r"[a-z0-9][a-z0-9'\u2019\-]+")
+_CLIP_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "about", "what", "when",
+    "where", "which", "how", "does", "have", "been", "were", "will", "would", "could", "should",
+    "your", "their", "there", "these", "those", "between", "within", "without", "using",
+})
 
 
 def _int(description: str, minimum: int, maximum: int) -> dict[str, Any]:
@@ -50,10 +69,10 @@ def _enum(description: str, values: list[str]) -> dict[str, Any]:
 
 _AUTHOR = _text("Filter by author name (case-insensitive substring)", MAX_QUERY_CHARS)
 _SOURCE = _enum("Filter by source type", ["calibre", "file"])
-_TRUNCATION = ("Max characters of each hit's text to return (default 500). "
-               "0 returns the whole chunk.")
+_TRUNCATION = ("Max characters of each hit's text to return (default 0 = whole chunk). "
+               "Pass a positive number to show a query-centered excerpt.")
 _IDS_NOTE = ("Each hit comes with its chunk id and document id and a provenance line "
-             "(format, chunk index, file name).")
+             "(format, chunk index, file name). Use read_passage to inspect neighboring chunks.")
 
 CONTEXT_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": _OBJECT,
@@ -89,9 +108,10 @@ TOOLS = [
         name="search",
         description=(
             "Search the Knowledge Palace - your personal knowledge base of books, articles, "
-            "and notes. Supports semantic, keyword, and hybrid search. Returns readable text, "
-            "one block per hit with its score, ids, provenance and the start of its text. "
-            + _IDS_NOTE + " Pass max_chars=0 for full chunks."
+            "and notes. Supports semantic, keyword, and hybrid search (default: hybrid). "
+            "Returns readable text with whole passages by default, one block per hit with "
+            "its score, ids, and provenance. "
+            + _IDS_NOTE
         ),
         inputSchema={
             "type": _OBJECT,
@@ -168,6 +188,27 @@ TOOLS = [
         },
         outputSchema=CONTEXT_OUTPUT_SCHEMA,
     ),
+    Tool(
+        name="read_passage",
+        description=(
+            "Read a chunk and its immediate neighboring chunks from a document "
+            "(chunk_index - window through chunk_index + window). Use after search/ask "
+            "when you need surrounding paragraphs, code examples, or caveats before "
+            "relying on a passage."
+        ),
+        inputSchema={
+            "type": _OBJECT,
+            "properties": {
+                "document_id": _text("Document UUID returned by search/similar/context", 64),
+                "chunk_index": _int("0-based chunk index from the hit's provenance", 0, 1_000_000),
+                "window": _int(
+                    "Neighboring chunks to include on each side (default: 1, max: 5)", 0, MAX_PASSAGE_WINDOW
+                ),
+            },
+            "required": ["document_id", "chunk_index"],
+            "additionalProperties": False,
+        },
+    ),
 ]
 
 
@@ -190,7 +231,34 @@ def format_results(results: SearchResults, max_chars: int = DEFAULT_MAX_CHARS) -
             lines.append(f"Tags: {', '.join(r.tags)}")
         if r.provenance:
             lines.append(f"Provenance: {_provenance(r.provenance)}")
-        lines.append(f"\n{_clip(r.content, max_chars)}\n")
+        lines.append(f"\n{_clip(r.content, max_chars, query=results.query)}\n")
+    return "\n".join(lines)
+
+
+def format_passage_window(window: PassageWindow | None) -> str:
+    """Format contiguous document chunks returned by ``read_passage``."""
+    if window is None or not window.chunks:
+        return "Passage not found for the given document_id and chunk_index."
+
+    start_idx = window.chunks[0].chunk_index
+    end_idx = window.chunks[-1].chunk_index
+    header = [
+        f"Title: {window.title}",
+        f"Document: {window.document_id}",
+    ]
+    if window.author:
+        header.append(f"Author: {window.author}")
+    header.append(f"Source: {window.source}")
+    if window.file_path:
+        header.append(f"File: {window.file_path.rsplit('/', 1)[-1]}")
+    header.append(f"Chunks: {start_idx}..{end_idx} (target: {window.target_chunk_index})\n")
+
+    lines = header
+    for chunk in window.chunks:
+        marker = " [target]" if chunk.chunk_index == window.target_chunk_index else ""
+        lines.append(f"--- Chunk {chunk.chunk_index}{marker} (id: {chunk.chunk_id}) ---")
+        lines.append(chunk.content)
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -210,12 +278,50 @@ def _provenance(prov: dict) -> str:
     return " · ".join(parts)
 
 
-def _clip(content: str, max_chars: int) -> str:
-    """Cut ``content`` to ``max_chars`` characters, saying so when it does."""
+def _query_terms(text: str) -> set[str]:
+    terms: set[str] = set()
+    for token in _WORD_RE.findall(text.lower()):
+        cleaned = token.strip("'\u2019-")
+        if len(cleaned) > 2 and cleaned not in _CLIP_STOPWORDS:
+            terms.add(cleaned[:-1] if len(cleaned) > 4 and cleaned.endswith("s") else cleaned)
+    return terms
+
+
+def _best_window_start(content: str, max_chars: int, query: str | None) -> int:
+    """Pick the ``max_chars`` window with the highest query-term overlap."""
+    if not query:
+        return 0
+    q_terms = _query_terms(query)
+    if not q_terms:
+        return 0
+
+    step = max(25, min(50, max_chars // 4))
+    best_start = 0
+    best_score = 0
+    limit = max(len(content) - max_chars, 0)
+    for start in range(0, limit + 1, step):
+        window_terms = _query_terms(content[start : start + max_chars])
+        overlap = len(q_terms & window_terms)
+        if overlap > best_score:
+            best_score = overlap
+            best_start = start
+    if best_start == 0:
+        return 0
+    # Snap forward slightly to a whitespace boundary so we don't start mid-word.
+    space = content.find(" ", best_start, min(best_start + 24, len(content)))
+    return space + 1 if space != -1 else best_start
+
+
+def _clip(content: str, max_chars: int, *, query: str | None = None) -> str:
+    """Cut ``content`` to ``max_chars`` characters, centering on query terms when possible."""
     if max_chars <= 0 or len(content) <= max_chars:
         return content
+    start = _best_window_start(content, max_chars, query)
+    end = min(start + max_chars, len(content))
+    excerpt = content[start:end]
+    prefix = "[...] " if start > 0 else ""
     return (
-        f"{content[:max_chars]}\n[... truncated: showing {max_chars} of {len(content)} characters. "
+        f"{prefix}{excerpt}\n[... truncated: showing {len(excerpt)} of {len(content)} characters. "
         "Call again with max_chars=0 for the whole chunk.]"
     )
 
@@ -292,14 +398,33 @@ async def call_tool(engine: SearchEngine, name: str, arguments: dict[str, Any]):
         # Both forms of the same JSON: structured for programmatic clients, text for others.
         return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))], payload
 
+    if name == "read_passage":
+        passage = await engine.get_passage_window(
+            document_id=arguments["document_id"],
+            chunk_index=arguments["chunk_index"],
+            window=arguments.get("window", 1),
+        )
+        return [TextContent(type="text", text=format_passage_window(passage))]
+
     raise InvalidQueryError(f"Unknown tool: {name!r}. Available: {', '.join(t.name for t in TOOLS)}")
+
+
+async def _warm_up_quietly(engine: SearchEngine) -> None:
+    """Preload the embedding model in the background without failing MCP startup."""
+    try:
+        await engine.warm_up()
+    except Exception:  # noqa: BLE001 - lazy load will surface errors on actual tool use
+        logger.exception("Background embedding warm-up failed; model will load on first use")
 
 
 async def run_mcp_server(config: Config) -> None:
     """Run the MCP server."""
-    await init_db(config.database.url)
+    # Each agent session spawns its own MCP process: keep the DB pool small so
+    # multiple concurrent sessions do not exhaust PostgreSQL max_connections.
+    await init_db(config.database.url, pool_size=2, max_overflow=3)
     await create_tables()
     engine = SearchEngine(config)
+    warm_up_task = asyncio.create_task(_warm_up_quietly(engine))
 
     server = Server("knowledge-palace")
 
@@ -319,16 +444,23 @@ async def run_mcp_server(config: Config) -> None:
             logger.exception("Tool %s failed", name)
             raise RuntimeError(f"{name} failed: {type(e).__name__}: {_first_line(e)}") from e
 
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(
-            read_stream,
-            write_stream,
-            InitializationOptions(
-                server_name="knowledge-palace",
-                server_version=__version__,
-                capabilities=server.get_capabilities(NotificationOptions(), {}),
-            ),
-        )
+    try:
+        async with stdio_server() as (read_stream, write_stream):
+            await server.run(
+                read_stream,
+                write_stream,
+                InitializationOptions(
+                    server_name="knowledge-palace",
+                    server_version=__version__,
+                    capabilities=server.get_capabilities(NotificationOptions(), {}),
+                ),
+            )
+    finally:
+        if not warm_up_task.done():
+            warm_up_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await warm_up_task
+        await close_db()
 
 
 def main(config_path: str | None = None) -> None:
@@ -337,4 +469,12 @@ def main(config_path: str | None = None) -> None:
     asyncio.run(run_mcp_server(config))
 
 
-__all__ = ["TOOLS", "call_tool", "context_payload", "format_results", "main", "run_mcp_server"]
+__all__ = [
+    "TOOLS",
+    "call_tool",
+    "context_payload",
+    "format_passage_window",
+    "format_results",
+    "main",
+    "run_mcp_server",
+]

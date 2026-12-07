@@ -93,9 +93,9 @@ async def seed(db: Config, notes_dir: Path) -> None:
     await IngestionPipeline(make_config(db, sources=replace(db.sources, paths=[str(notes_dir)]))).run("files")
 
 
-async def test_list_tools_announces_four_documented_tools(mcp: McpSession):
+async def test_list_tools_announces_five_documented_tools(mcp: McpSession):
     tools = (await mcp.call("tools/list", {}))["result"]["tools"]
-    assert [tool["name"] for tool in tools] == ["search", "similar", "ask", "context"]
+    assert [tool["name"] for tool in tools] == ["search", "similar", "ask", "context", "read_passage"]
     for tool in tools:
         assert tool["inputSchema"]["additionalProperties"] is False
 
@@ -144,7 +144,7 @@ async def test_unknown_tool_names_the_available_ones(mcp: McpSession):
     answer = await mcp.call("tools/call", {"name": "nope", "arguments": {}})
     assert answer["result"]["isError"] is True
     assert "Unknown tool: 'nope'" in answer["result"]["content"][0]["text"]
-    assert "search, similar, ask, context" in answer["result"]["content"][0]["text"]
+    assert "search, similar, ask, context, read_passage" in answer["result"]["content"][0]["text"]
 
 
 async def test_context_returns_structured_json(mcp: McpSession, db: Config, tmp_path: Path):

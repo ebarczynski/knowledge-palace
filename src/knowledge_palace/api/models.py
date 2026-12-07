@@ -64,3 +64,19 @@ class DocumentsResponse(BaseModel):
     offset: int
     limit: int
     documents: list[DocumentListItem]
+
+
+class PassageChunkItem(BaseModel):
+    chunk_id: str
+    chunk_index: int
+    content: str
+
+
+class PassageWindowResponse(BaseModel):
+    document_id: str
+    title: str
+    author: str | None
+    source: str
+    file_path: str | None
+    target_chunk_index: int
+    chunks: list[PassageChunkItem]

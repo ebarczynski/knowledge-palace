@@ -34,7 +34,7 @@ _SYNONYM_GROUPS: list[list[str]] = [
     ["embedding", "embeddings", "vector embedding", "text embedding"],
     ["rag", "retrieval augmented generation", "retrieval-augmented generation"],
     ["transformer", "transformers", "attention model"],
-    ["quantization", "quantization", "int8", "int4", "4-bit", "8-bit"],
+    ["quantization", "int8", "int4", "4-bit", "8-bit"],
     ["distillation", "knowledge distillation", "model distillation"],
     ["perplexity", "language model evaluation"],
     # --- Concurrency / async ---
