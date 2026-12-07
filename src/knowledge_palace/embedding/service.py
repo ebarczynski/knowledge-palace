@@ -64,6 +64,12 @@ class EmbeddingService:
         """Backend in use once the model is loaded: ``mlx``, ``onnx`` or ``pytorch``."""
         return self._backend
 
+    @property
+    def embedding_version(self) -> str:
+        """Canonical fingerprint of model + task-prefix mode stored with chunks."""
+        prefix_mode = "prefixed" if self._use_prefixes else "raw"
+        return f"{self.config.model}|{prefix_mode}"
+
     async def load(self) -> None:
         """Load the model now (in a thread pool); concurrent callers share one load."""
         if self._model is not None:
@@ -146,10 +152,15 @@ class EmbeddingService:
         """Try to load model with ONNX Runtime backend."""
         from sentence_transformers import SentenceTransformer
 
+        if self.config.device != "cpu":
+            console.print(
+                f"[dim]Note: ONNX Runtime runs on CPUExecutionProvider; "
+                f"device={self.config.device!r} only applies to provider='pytorch'[/dim]"
+            )
         console.print(f"Loading embedding model: [cyan]{self.config.model}[/cyan] [dim](ONNX)[/dim]")
         return SentenceTransformer(
             self._local_model_path(),
-            device=self.config.device,
+            device="cpu",
             # nomic-embed-text-v1.5 has no native config class in transformers:
             # loading it with trust_remote_code=False raises a ValueError. This
             # executes the model author's code from their nomic-ai repos, at
@@ -160,14 +171,26 @@ class EmbeddingService:
         )
 
     def _load_pytorch(self):
-        """Load model with PyTorch backend (fallback)."""
+        """Load model with PyTorch backend (CPU, CUDA, or Apple Silicon MPS)."""
+        import torch
         from sentence_transformers import SentenceTransformer
 
-        console.print(f"Loading embedding model: [cyan]{self.config.model}[/cyan] [dim](PyTorch)[/dim]")
+        model_kwargs: dict[str, object] = {}
+        # fp16 on MPS/CUDA is ~1.5-2x faster than fp32 (~48 passages/s on Apple
+        # Silicon MPS vs ~25/s fp32) with 0.999997 median cosine parity vs ONNX.
+        if self.config.device in ("mps", "cuda"):
+            model_kwargs["torch_dtype"] = torch.float16
+
+        dtype_note = " fp16" if model_kwargs else ""
+        console.print(
+            f"Loading embedding model: [cyan]{self.config.model}[/cyan] "
+            f"[dim](PyTorch {self.config.device}{dtype_note})[/dim]"
+        )
         return SentenceTransformer(
             self._local_model_path(),
             device=self.config.device,
             trust_remote_code=True,  # see _load_onnx
+            model_kwargs=model_kwargs or None,
         )
 
     def _load_model(self):
@@ -237,7 +260,8 @@ class EmbeddingService:
         if not texts:
             return []
 
-        model_bundle = self._load_model()
+        await self.load()
+        model_bundle = self._model
 
         # Filter empty texts
         non_empty_indices = [i for i, t in enumerate(texts) if t.strip()]
@@ -262,10 +286,10 @@ class EmbeddingService:
                 None, self._encode_sentence_transformers, model_bundle, non_empty_texts
             )
 
-        # Convert to float16 lists for storage (halves DB storage)
+        # Preserve float32 precision matching PostgreSQL's vector(768) storage.
         result: list[list[float] | None] = [None] * len(texts)
         for idx, embedding in zip(non_empty_indices, embeddings, strict=True):
-            result[idx] = embedding.astype(np.float16).tolist()
+            result[idx] = embedding.astype(np.float32).tolist()
 
         return result
 
@@ -309,7 +333,8 @@ class EmbeddingService:
         """
         if not text.strip():
             raise ValueError("Cannot embed empty query")
-        model_bundle = self._load_model()
+        await self.load()
+        model_bundle = self._model
 
         prefixed = (_QUERY_PREFIX + text) if self._use_prefixes else text
         loop = asyncio.get_running_loop()
@@ -321,7 +346,7 @@ class EmbeddingService:
             embeddings = await loop.run_in_executor(
                 None, self._encode_sentence_transformers, model_bundle, [prefixed]
             )
-        return embeddings[0].astype(np.float16).tolist()
+        return embeddings[0].astype(np.float32).tolist()
 
 
 __all__ = ["EmbeddingService"]

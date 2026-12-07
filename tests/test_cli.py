@@ -93,3 +93,17 @@ def test_search_rejects_a_blank_query_cleanly(tmp_path: Path):
     result = invoke("--config", str(config), "search", "   ")
     assert result.exit_code == 1
     assert "must not be empty" in result.output and "Traceback" not in result.output
+
+
+def test_doctor_vector_classifier_distinguishes_prefixed_and_unprefixed():
+    import numpy as np
+
+    from knowledge_palace.doctor import classify_vectors
+
+    prefixed = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+    unprefixed = np.array([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    stored = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+    labels, med_p, med_u = classify_vectors(stored, prefixed, unprefixed)
+    assert labels == ["P", "U", "?"]
+    assert 0.0 <= med_p <= 1.0 and 0.0 <= med_u <= 1.0

@@ -68,15 +68,17 @@ class Chunk(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     embedding = mapped_column(Vector(EMBEDDING_DIMENSIONS), nullable=True)  # pgvector
+    embedding_version: Mapped[str | None] = mapped_column(Text, nullable=True)
     token_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     metadata_: Mapped[dict | None] = mapped_column("metadata", JSONB, default=dict)
 
     document: Mapped[Document] = relationship(back_populates="chunks")
 
-    # Same names and parameters as migrations/001_initial.sql, so a schema
-    # created by create_all() and one created by the SQL files are identical.
+    # Same names and parameters as migrations/001_initial.sql + 005_embedding_metadata.sql,
+    # so a schema created by create_all() and one created by the SQL files are identical.
     __table_args__ = (
         Index("ix_chunks_document_id", "document_id"),
+        Index("ix_chunks_embedding_version", "embedding_version"),
         Index("ix_chunks_embedding_hnsw", "embedding", postgresql_using="hnsw",
               postgresql_with={"m": 16, "ef_construction": 64},
               postgresql_ops={"embedding": "vector_cosine_ops"}),
@@ -104,17 +106,19 @@ _engine = None
 _session_factory = None
 
 
-async def init_db(database_url: str) -> None:
+async def init_db(database_url: str, *, pool_size: int = 20, max_overflow: int = 10) -> None:
     """Initialize async engine and session factory.
 
     Re-initializing (e.g. ``kp ingest`` after another command in the same
     process) disposes the previous engine first, so its pooled connections do
-    not leak.
+    not leak. Short-lived or per-session callers (e.g. ``kp mcp``) should pass
+    a small ``pool_size`` so multiple sessions do not exhaust PostgreSQL's
+    ``max_connections``.
     """
     global _engine, _session_factory
     if _engine is not None:
         await _engine.dispose()
-    _engine = create_async_engine(database_url, echo=False, pool_size=20, max_overflow=10)
+    _engine = create_async_engine(database_url, echo=False, pool_size=pool_size, max_overflow=max_overflow)
     _session_factory = async_sessionmaker(_engine, class_=AsyncSession, expire_on_commit=False)
 
 

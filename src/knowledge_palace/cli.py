@@ -97,18 +97,35 @@ def pg_dump_argv(database: DatabaseConfig, backup_path: str) -> list[str]:
 @cli.command("reindex-embeddings")
 @click.option("--skip-backup", is_flag=True, help="Skip the automatic pg_dump backup")
 @click.option("--start-after", default=0, type=int, metavar="ROWS",
-              help="Resume: skip the first ROWS chunks (id-ordered). Use the "
-                   "'rows re-embedded' count from an interrupted run.")
+              help="Legacy resume: skip the first ROWS chunks (id-ordered) before starting keyset iteration.")
+@click.option("--force", is_flag=True,
+              help="Re-embed all chunks even if embedding_version already matches the current model/prefix.")
+@click.option("--drop-hnsw", is_flag=True,
+              help="Drop ix_chunks_embedding_hnsw before bulk updates and recreate it once at the end.")
 @click.option("--provider", type=click.Choice(["auto", "onnx", "pytorch"]), default="auto",
               help="Force an embedding backend (pytorch = CUDA/MPS GPU path)")
-@click.option("--batch", default=32, type=int, metavar="N", help="Embedding batch size")
+@click.option("--device", type=click.Choice(["cpu", "mps", "cuda"]), default=None,
+              help="Override [embedding].device (applies to provider=pytorch)")
+@click.option("--batch", default=16, type=int, metavar="N",
+              help="Model mini-batch size (default: 16; 8 is fastest on MPS)")
 @click.pass_context
-def reindex_embeddings(ctx, skip_backup: bool, start_after: int, provider: str, batch: int):
-    """Re-embed all chunks with current embedding settings.
+def reindex_embeddings(
+    ctx,
+    skip_backup: bool,
+    start_after: int,
+    force: bool,
+    drop_hnsw: bool,
+    provider: str,
+    device: str | None,
+    batch: int,
+):
+    """Re-embed chunks with current embedding settings.
 
-    Required after changing [embedding] settings that affect vectors (e.g.
-    nomic task prefixes or a different model of the same dimension). Creates
-    a pg_dump backup of the database first unless --skip-backup is given.
+    By default only re-embeds chunks whose ``embedding_version`` differs from
+    the configured model/prefix, so interrupted runs resume automatically. Pass
+    ``--force`` to rebuild every chunk, or ``--drop-hnsw`` for faster full
+    re-embeds. Creates a ``pg_dump`` backup first unless ``--skip-backup`` is
+    given.
     """
     import subprocess
     import tempfile
@@ -116,14 +133,15 @@ def reindex_embeddings(ctx, skip_backup: bool, start_after: int, provider: str, 
 
     from sqlalchemy import text as sql_text
 
-    from .db import close_db, init_db, session_context
+    from .db import close_db, create_tables, init_db, session_context
     from .embedding.service import EmbeddingService
 
     config = ctx.obj["config"]
     console.print("\n[bold cyan]🏛️  Knowledge Palace — Embedding Re-index[/bold cyan]\n")
 
     async def run():
-        await init_db(config.database.url)
+        await init_db(config.database.url, pool_size=4, max_overflow=2)
+        await create_tables()
 
         # 1. Backup (safety: old embeddings are overwritten in place). A private
         #    directory, not a predictable name in a shared /tmp.
@@ -142,68 +160,197 @@ def reindex_embeddings(ctx, skip_backup: bool, start_after: int, provider: str, 
                 return
             console.print("[green]✓ backup written[/green]")
 
-        # 2. Stream (id, content) in batches and re-embed.
-        #    Writes are batched: one UPDATE ... FROM (VALUES ...) statement +
-        #    one commit per batch. Per-row UPDATEs against the HNSW index are
-        #    ~25x slower (134k fsyncs).
+        # 2. Stream (id, content) via keyset pagination (O(N), not O(N^2) OFFSET)
+        #    and write each batch in a single unnest() UPDATE statement.
+        #    Fetch 256+ rows per DB round-trip so sentence-transformers can
+        #    length-sort across a wide window before slicing into `batch`
+        #    mini-batches (cuts attention padding waste substantially on GPU).
         if provider != "auto":
             config.embedding.provider = provider
+        if device is not None:
+            config.embedding.device = device
+        config.embedding.batch_size = batch
+        fetch_size = max(batch * 16, 256)
         svc = EmbeddingService(config.embedding)
-        batch_size = batch
-        offset = start_after
-        done = start_after
+        target_version = svc.embedding_version
+        version_filter = not force and start_after == 0
+
+        if drop_hnsw:
+            console.print("[dim]Dropping HNSW index for bulk re-embedding...[/dim]")
+            async with session_context() as session:
+                await session.execute(sql_text("DROP INDEX IF EXISTS ix_chunks_embedding_hnsw"))
+                await session.commit()
+
+        last_id: str | None = None
+        if start_after > 0:
+            async with session_context() as session:
+                cursor_row = (await session.execute(
+                    sql_text("SELECT id::text FROM chunks ORDER BY id LIMIT 1 OFFSET :off"),
+                    {"off": start_after - 1},
+                )).fetchone()
+                if cursor_row is not None:
+                    last_id = str(cursor_row[0])
+
+        async with session_context() as session:
+            if version_filter:
+                total_todo = int((await session.execute(
+                    sql_text("SELECT count(*) FROM chunks WHERE embedding_version IS DISTINCT FROM :ver"),
+                    {"ver": target_version},
+                )).scalar() or 0)
+            else:
+                total_all = int((await session.execute(sql_text("SELECT count(*) FROM chunks"))).scalar() or 0)
+                total_todo = max(total_all - start_after, 0)
+
+        done = 0
         errors = 0
         started = _time.perf_counter()
 
-        with Progress(
-            SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
-            BarColumn(), TaskProgressColumn(),
-            TimeRemainingColumn(), console=console,
-        ) as progress:
-            total_task = progress.add_task("Re-embedding", total=None)
-            while True:
-                async with session_context() as session:
-                    rows = (await session.execute(
-                        sql_text("SELECT id, content FROM chunks ORDER BY id "
-                                 "LIMIT :n OFFSET :o"),
-                        {"n": batch_size, "o": offset},
-                    )).fetchall()
-                if not rows:
-                    break
-                ids = [r[0] for r in rows]
-                texts = [r[1] for r in rows]
-                embs = await svc.embed_batch(texts)
-
-                updates = [
-                    {"id": str(cid), "e": str(emb)}
-                    for cid, emb in zip(ids, embs, strict=True)
-                    if emb is not None
-                ]
-                errors += len(rows) - len(updates)
-                if updates:
+        try:
+            with Progress(
+                SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+                BarColumn(), TaskProgressColumn(),
+                TimeRemainingColumn(), console=console,
+            ) as progress:
+                total_task = progress.add_task("Re-embedding", total=total_todo or None)
+                while True:
+                    where_parts = []
+                    params: dict[str, object] = {"n": fetch_size}
+                    if version_filter:
+                        where_parts.append("embedding_version IS DISTINCT FROM :ver")
+                        params["ver"] = target_version
+                    if last_id is not None:
+                        where_parts.append("id > CAST(:last_id AS uuid)")
+                        params["last_id"] = last_id
+                    where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
                     async with session_context() as session:
-                        await session.execute(
-                            sql_text(
-                                "UPDATE chunks SET embedding = CAST(v.embedding AS vector) "
-                                "FROM (VALUES (:id, :e)) AS v(id, embedding) "
-                                "WHERE chunks.id = CAST(v.id AS uuid)"
-                            ),
-                            updates,
+                        rows = (await session.execute(
+                            sql_text(f"SELECT id::text, content FROM chunks {where_sql} ORDER BY id LIMIT :n"),  # noqa: S608
+                            params,
+                        )).fetchall()
+                    if not rows:
+                        break
+                    ids = [str(r[0]) for r in rows]
+                    texts = [str(r[1]) for r in rows]
+                    last_id = ids[-1]
+
+                    try:
+                        embs = await svc.embed_batch(texts)
+                    except RuntimeError as exc:
+                        if "out of memory" not in str(exc).lower() or config.embedding.batch_size <= 1:
+                            raise
+                        console.print(
+                            "[yellow]GPU/MPS memory spike — clearing cache and retrying batch at size 1[/yellow]"
                         )
-                        await session.commit()
-                done += len(rows)
-                offset += batch_size
-                progress.update(total_task, completed=done,
-                                total=max(done, 1))
+                        if svc.backend == "pytorch" and config.embedding.device == "mps":
+                            import gc
+
+                            import torch
+
+                            gc.collect()
+                            torch.mps.synchronize()
+                            torch.mps.empty_cache()
+                        prev_bs = config.embedding.batch_size
+                        config.embedding.batch_size = 1
+                        try:
+                            embs = await svc.embed_batch(texts)
+                        finally:
+                            config.embedding.batch_size = prev_bs
+                    if svc.backend == "pytorch" and config.embedding.device == "mps":
+                        import gc
+
+                        import torch
+
+                        gc.collect()
+                        torch.mps.synchronize()
+                        torch.mps.empty_cache()
+                    valid_ids: list[str] = []
+                    valid_embs: list[str] = []
+                    for cid, emb in zip(ids, embs, strict=True):
+                        if emb is not None:
+                            valid_ids.append(cid)
+                            valid_embs.append(str(emb))
+                    errors += len(rows) - len(valid_ids)
+                    if valid_ids:
+                        async with session_context() as session:
+                            await session.execute(
+                                sql_text(
+                                    "UPDATE chunks SET embedding = v.emb, embedding_version = :ver "
+                                    "FROM unnest(CAST(:ids AS uuid[]), CAST(:embs AS vector[])) AS v(id, emb) "
+                                    "WHERE chunks.id = v.id"
+                                ),
+                                {"ids": valid_ids, "embs": valid_embs, "ver": target_version},
+                            )
+                            await session.commit()
+                    done += len(rows)
+                    progress.update(total_task, completed=done, total=max(total_todo, done, 1))
+        finally:
+            if drop_hnsw:
+                console.print("[dim]Rebuilding HNSW index (ix_chunks_embedding_hnsw)...[/dim]")
+                async with session_context() as session:
+                    await session.execute(
+                        sql_text(
+                            "CREATE INDEX IF NOT EXISTS ix_chunks_embedding_hnsw ON chunks "
+                            "USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)"
+                        )
+                    )
+                    await session.commit()
+                console.print("[green]✓ HNSW index rebuilt[/green]")
 
         elapsed = _time.perf_counter() - started
         console.print(
             f"\n[bold green]Done:[/bold green] {done} chunks re-embedded "
-            f"in {elapsed:.0f}s ({done / max(elapsed, 0.001):.0f}/s), {errors} errors"
+            f"in {elapsed:.0f}s ({done / max(elapsed, 0.001):.1f}/s), {errors} errors"
         )
         await close_db()
 
     asyncio.run(run())
+
+
+@cli.command()
+@click.option(
+    "--check-prefixes",
+    default=40,
+    type=click.IntRange(0, 500),
+    show_default=True,
+    help="Sample N chunks across the ID-ordered table to verify task-prefix consistency (0 skips model load).",
+)
+@click.pass_context
+def doctor(ctx, check_prefixes: int):
+    """Run read-only health and integrity checks on the database and vector index."""
+    from .doctor import run_doctor
+
+    config = ctx.obj["config"]
+    console.print("\n[bold cyan]🏛️  Knowledge Palace — Doctor[/bold cyan]\n")
+    report = asyncio.run(run_doctor(config, check_prefixes=check_prefixes))
+
+    console.print(f"  PostgreSQL: {report.pg_version or 'unknown'}")
+    console.print(
+        f"  pgvector:   {report.pgvector_version or 'missing'} "
+        f"({'[green]ok[/green]' if report.pgvector_ok else '[red]FAILED[/red]'})"
+    )
+    console.print(f"  Corpus:     {report.documents:,} documents, {report.chunks:,} chunks")
+    console.print(f"  NULL vecs:  {report.null_embeddings:,}")
+    if report.has_embedding_version_column:
+        versions = ", ".join(f"{k}: {v:,}" for k, v in report.embedding_versions.items()) or "none"
+        console.print(f"  Versions:   {versions}")
+    if report.prefix_sample is not None:
+        ps = report.prefix_sample
+        console.print(
+            f"  Prefix sample ({ps.sample_size} chunks): "
+            f"{ps.prefixed} prefixed, {ps.unprefixed} unprefixed, {ps.other} other "
+            f"(1st half unprefixed: {ps.first_half_unprefixed}, 2nd half: {ps.second_half_unprefixed})"
+        )
+
+    for w in report.warnings:
+        console.print(f"  [yellow]! {w}[/yellow]")
+    for e in report.errors:
+        console.print(f"  [red]✗ {e}[/red]")
+
+    if report.ok:
+        console.print("\n[bold green]Healthy[/bold green]")
+    else:
+        console.print("\n[bold red]Unhealthy — see errors above[/bold red]")
+        ctx.exit(1)
 
 
 @cli.command()
@@ -380,12 +527,14 @@ file_extensions = [".md", ".txt", ".org", ".rst"]
 
 [embedding]
 model = "nomic-ai/nomic-embed-text-v1.5"
-# Backend is auto-selected: ONNX Runtime (on the CPU), then PyTorch. MLX is
+# Backend is auto-selected: ONNX Runtime (on CPU), then PyTorch. MLX is
 # used automatically only if mlx-embeddings is installed and supports the
 # model's architecture (nomic_bert is not supported).
 provider = "auto"
-batch_size = 32
+# 16 matches 32 throughput on CPU ONNX while cutting peak RSS from 4.9 GB to 3.5 GB.
+batch_size = 16
 dimensions = 768
+# Applies to provider = "pytorch" ("cpu", "cuda", or "mps"). Ignored by ONNX CPU.
 device = "cpu"
 
 [chunking]
@@ -404,6 +553,17 @@ default_limit = 10
 # with task prefixes; re-calibrate (kp eval) if you change the embedding model.
 # 0 disables the floor.
 min_similarity = 0.72
+# pgvector HNSW query-time beam width (pgvector default is 40).
+ef_search = 150
+
+[reranker]
+# Optional Stage-2 cross-encoder reranking (no re-ingest required).
+enabled = false
+model = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+device = "cpu"
+candidates = 30
+min_score = 0.0
+stage1_min_similarity = 0.62
 
 [api]
 # 127.0.0.1 = local-only. The API has no authentication: use "0.0.0.0" only

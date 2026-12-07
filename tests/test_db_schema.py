@@ -18,12 +18,14 @@ CANONICAL_INDEXES = [
     "idx_chunks_content_tsvector",
     "ix_chunks_document_id",
     "ix_chunks_embedding_hnsw",
+    "ix_chunks_embedding_version",
 ]
 MIGRATIONS = [
     "001_initial.sql",
     "002_tsvector_column.sql",
     "003_drop_redundant_indexes.sql",
     "004_timestamp_columns.sql",
+    "005_embedding_metadata.sql",
 ]
 
 # What SQLAlchemy's create_all() produced before the fix: no tsvector column, a
@@ -102,7 +104,7 @@ async def test_a_hand_migrated_database_converges(db):
             "CREATE INDEX ix_chunks_embedding ON chunks USING hnsw (embedding vector_cosine_ops)"))
         await session.execute(text("DELETE FROM schema_migrations"))
         await session.commit()
-    assert len((await state())["indexes"]) == 6
+    assert len((await state())["indexes"]) == 7
 
     await create_tables()
 
