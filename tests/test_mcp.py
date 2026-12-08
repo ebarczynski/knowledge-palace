@@ -8,13 +8,15 @@ import jsonschema
 import pytest
 
 from knowledge_palace.mcp_server.server import (
+    DEFAULT_MAX_CHARS,
     TOOLS,
     ask_text,
     call_tool,
     context_payload,
+    format_passage_window,
     format_results,
 )
-from knowledge_palace.search.engine import InvalidQueryError, SearchResult, SearchResults
+from knowledge_palace.search.engine import InvalidQueryError, PassageChunk, PassageWindow, SearchResult, SearchResults
 
 PROVENANCE = {"format": "epub", "chunk_index": 2, "file_path": "/lib/Author/Book (7)/book.epub", "calibre_id": 7}
 LONG = ("The Tokio runtime schedules tasks onto worker threads with a work-stealing scheduler. " * 12)[:1200]
@@ -33,8 +35,8 @@ def results(mode: str = "hybrid", *, content: str = LONG, with_provenance: bool 
 BY_NAME = {tool.name: tool for tool in TOOLS}
 
 
-def test_four_tools_are_exposed():
-    assert [tool.name for tool in TOOLS] == ["search", "similar", "ask", "context"]
+def test_five_tools_are_exposed():
+    assert [tool.name for tool in TOOLS] == ["search", "similar", "ask", "context", "read_passage"]
 
 
 def test_search_output_carries_ids_and_provenance():
@@ -47,13 +49,50 @@ def test_search_output_carries_ids_and_provenance():
     assert "/lib/Author" not in text, "provenance shows the file name, not the whole path"
 
 
-def test_truncation_is_explicit_and_can_be_turned_off():
+def test_whole_passages_are_returned_by_default_and_clipping_is_explicit():
+    assert DEFAULT_MAX_CHARS == 0
+    assert LONG in format_results(results())
     text = format_results(results(), max_chars=500)
     assert len(LONG) > 500
     assert f"truncated: showing 500 of {len(LONG)} characters" in text and "max_chars=0" in text
     assert LONG not in text
     assert LONG in format_results(results(), max_chars=0)
     assert LONG in format_results(results(), max_chars=5000)
+
+
+def test_clipping_centers_on_query_overlap_window():
+    content = (
+        ("Introductory filler sentence. " * 25)
+        + "Kotlin secondary constructors must delegate to primary."
+        + (" Trailing filler." * 25)
+    )
+    res = results(content=content)
+    res.query = "Kotlin secondary constructor"
+    clipped = format_results(res, max_chars=200)
+    assert "secondary constructors must delegate" in clipped
+    assert "[...] " in clipped and "truncated:" in clipped
+
+
+def test_read_passage_formatting():
+    window = PassageWindow(
+        document_id="22222222-2222-2222-2222-222222222222",
+        title="Kotlin Patterns",
+        author="Alexey Soshin",
+        source="calibre",
+        file_path="/books/kotlin.epub",
+        target_chunk_index=4,
+        chunks=[
+            PassageChunk("id-3", 3, "Before text."),
+            PassageChunk("id-4", 4, "Target text."),
+            PassageChunk("id-5", 5, "After text."),
+        ],
+    )
+    rendered = format_passage_window(window)
+    assert "Chunks: 3..5 (target: 4)" in rendered
+    assert "--- Chunk 4 [target] (id: id-4) ---" in rendered
+    assert "Before text." in rendered and "Target text." in rendered and "After text." in rendered
+    assert "File: kotlin.epub" in rendered
+    assert "not found" in format_passage_window(None).lower()
 
 
 @pytest.mark.parametrize(
@@ -108,6 +147,9 @@ def test_tool_schemas_are_closed_and_bounded():
     assert (similar["threshold"]["minimum"], similar["threshold"]["maximum"]) == (0, 1)
     assert (similar["limit"]["minimum"], similar["limit"]["maximum"]) == (1, 50)
     assert (BY_NAME["ask"].inputSchema["properties"]["limit"]["maximum"]) == 50
+    rp = BY_NAME["read_passage"].inputSchema["properties"]
+    assert (rp["window"]["minimum"], rp["window"]["maximum"]) == (0, 5)
+    assert rp["chunk_index"]["minimum"] == 0
 
 
 def test_the_schemas_are_valid_json_schema_and_reject_bad_arguments():
@@ -121,11 +163,17 @@ def test_the_schemas_are_valid_json_schema_and_reject_bad_arguments():
         ("context", {"query": "x", "limit": -3}),
         ("similar", {"text": "x", "threshold": 7}),
         ("ask", {"question": ""}),
+        ("read_passage", {"document_id": "abc", "chunk_index": -1}),
+        ("read_passage", {"document_id": "abc", "chunk_index": 0, "window": 9}),
     ]
     for name, arguments in bad:
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(arguments, BY_NAME[name].inputSchema)
-    accepted = [("search", {"query": "x", "max_chars": 0}), ("context", {"query": "x", "max_variants": 12})]
+    accepted = [
+        ("search", {"query": "x", "max_chars": 0}),
+        ("context", {"query": "x", "max_variants": 12}),
+        ("read_passage", {"document_id": "22222222-2222-2222-2222-222222222222", "chunk_index": 2, "window": 2}),
+    ]
     for name, arguments in accepted:
         jsonschema.validate(arguments, BY_NAME[name].inputSchema)
 
@@ -138,7 +186,7 @@ def test_tool_descriptions_do_not_promise_an_answer_or_metal():
 
 
 async def test_unknown_tool_is_reported_as_an_error():
-    with pytest.raises(InvalidQueryError, match="Unknown tool: 'nope'.*search, similar, ask, context"):
+    with pytest.raises(InvalidQueryError, match="Unknown tool: 'nope'.*search, similar, ask, context, read_passage"):
         await call_tool(None, "nope", {})  # type: ignore[arg-type]
 
 

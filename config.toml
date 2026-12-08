@@ -20,9 +20,11 @@ file_extensions = [".md", ".txt", ".org", ".rst"]
 model = "nomic-ai/nomic-embed-text-v1.5"
 provider = "auto"
 dimensions = 768
-# Use "cuda" for NVIDIA GPU, "mps" for Apple Silicon, "cpu" otherwise
+# Applies to provider = "pytorch" ("cuda" for NVIDIA, "mps" for Apple Silicon).
+# Ignored by ONNX Runtime, which runs on CPUExecutionProvider.
 device = "mps"
-batch_size = 32
+# 16 matches 32 throughput on CPU ONNX while cutting peak RSS from 4.9 GB to 3.5 GB.
+batch_size = 16
 
 [chunking]
 strategy = "semantic"
@@ -36,10 +38,22 @@ hybrid_weight_vector = 0.7
 hybrid_weight_fts = 0.3
 default_limit = 10
 # Quality floor for vector matches (cosine 0-1). Calibrated for
-# nomic-embed-text-v1.5 WITH task prefixes: in-domain floor 0.720,
-# out-of-domain peak 0.718. Lower to ~0.70 to favor recall, raise to
-# ~0.75 to favor precision. 0.0 disables the gate.
-min_similarity = 0.72
+# nomic-embed-text-v1.5 WITH task prefixes across 100% of the repaired index
+# (out-of-domain peak 0.723 at ef_search=150). 0.0 disables the gate.
+min_similarity = 0.725
+# pgvector HNSW query-time beam width (pgvector default is 40).
+ef_search = 150
+
+[reranker]
+# Optional Stage-2 cross-encoder reranker (no re-ingest or DB change needed).
+# Downloads ~80 MB on first enable; adds ~128 ms on Apple Silicon MPS fp16
+# (or ~425 ms on CPU ONNX) while lifting passage MRR@10 from 0.401 -> 0.521.
+enabled = true
+model = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+device = "mps"
+candidates = 30
+min_score = 0.0
+stage1_min_similarity = 0.62
 
 [api]
 # 127.0.0.1 = local-only access (no LAN exposure). Use 0.0.0.0 to allow

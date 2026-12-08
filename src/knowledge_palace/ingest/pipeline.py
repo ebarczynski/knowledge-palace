@@ -386,12 +386,14 @@ class IngestionPipeline:
         )
         session.add(db_doc)
         await session.flush()
+        emb_version = self.embedding_service.embedding_version
         session.add_all(
             Chunk(
                 document_id=db_doc.id,
                 content=chunk.content,
                 chunk_index=chunk.index,
                 embedding=embedding,
+                embedding_version=emb_version if embedding is not None else None,
                 token_count=chunk.token_count,
                 metadata_=chunk.metadata,
             )

@@ -21,6 +21,8 @@ from .models import (
     DocumentResponse,
     DocumentsResponse,
     HealthResponse,
+    PassageChunkItem,
+    PassageWindowResponse,
     SearchResponse,
     SearchResultItem,
     SimilarResponse,
@@ -235,6 +237,30 @@ def create_app(config: Config) -> FastAPI:
                 metadata=doc.metadata_ or {},
                 created_at=doc.created_at.isoformat(),
             )
+
+    @app.get("/api/v1/documents/{document_id}/passages", response_model=PassageWindowResponse)
+    async def get_document_passages(
+        document_id: uuid.UUID,
+        chunk_index: int = Query(..., ge=0, description="Target 0-based chunk index"),
+        window: int = Query(1, ge=0, le=5, description="Number of neighboring chunks before and after"),
+    ):
+        """Return contiguous chunks ``[chunk_index - window .. chunk_index + window]`` for a document."""
+        engine = get_search_engine()
+        passage = await engine.get_passage_window(str(document_id), chunk_index=chunk_index, window=window)
+        if passage is None:
+            raise HTTPException(status_code=404, detail="Document or chunk range not found")
+        return PassageWindowResponse(
+            document_id=passage.document_id,
+            title=passage.title,
+            author=passage.author,
+            source=passage.source,
+            file_path=passage.file_path,
+            target_chunk_index=passage.target_chunk_index,
+            chunks=[
+                PassageChunkItem(chunk_id=c.chunk_id, chunk_index=c.chunk_index, content=c.content)
+                for c in passage.chunks
+            ],
+        )
 
     return app
 

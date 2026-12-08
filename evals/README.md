@@ -1,10 +1,22 @@
 # Retrieval Quality Eval
 
-Scores the replies Knowledge Palace returns for realistic engineering questions
-and gates regressions. Use it whenever you change anything that affects
-retrieval — chunking, the embedding model, task prefixes, `min_similarity`,
+Knowledge Palace uses **two complementary evaluation suites** against a live
+`kp serve` instance, plus a read-only index integrity check (`kp doctor`):
+
+1. **Title-level regression gate (`kp eval` / `evals/cases/*.jsonl`)** — 59
+   cases checking whether an expected book appears in top-k and whether
+   out-of-domain probes stay empty. Fast CI-style regression gate.
+2. **Passage-level & visibility eval (`evals/run_passage_eval.py` /
+   `evals/passage_cases.jsonl`)** — 87 cases (71 grounded questions/keyword
+   variants with exact `gold_chunk_id` + verbatim `evidence` spans, plus 16
+   out-of-library negatives). Measures whether the *exact answering passage*
+   ranks in top-5/top-10 and survives truncation.
+
+Use both whenever you change anything that affects retrieval — chunking, the
+embedding model, task prefixes, `min_similarity`, `ef_search`, `[reranker]`,
 hybrid weights, fusion, or the extraction pipeline — and re-baseline when the
-change is intentional.
+change is intentional. See `evals/report-a.md` and `evals/report-b.md` for the
+full empirical audit that motivated the passage-level suite and recent fixes.
 
 This eval and the `tests/` suite divide the work: the tests prove mechanics
 (chunk boundaries, fusion arithmetic, schema shape, sync behaviour, API
@@ -44,6 +56,19 @@ The standalone wrapper works without the CLI:
 
 ```bash
 .venv/bin/python evals/run_eval.py --gate --show-misses
+```
+
+Run the passage-level evaluation:
+
+```bash
+.venv/bin/python evals/run_passage_eval.py
+.venv/bin/python evals/run_passage_eval.py --json evals/baselines/passage-baseline-<date>.json
+```
+
+Verify index integrity (pgvector, indexes, NULL vectors, prefix consistency):
+
+```bash
+.venv/bin/kp doctor --check-prefixes 40
 ```
 
 ## What is measured
@@ -95,7 +120,52 @@ rescue them; the negative probes in this eval tell you immediately whether the
 lowered gate still keeps "wine tasting" and "Formula 1" queries clean. Run
 `kp eval --gate` after any such change and compare before/after.
 
+### Passage-level eval & measured progression (2026-12-07)
+
+`evals/passage_cases.jsonl` holds **87 cases**: 57 natural-language questions
+written from sampled passages, 14 keyword-style variants of them (each linked
+to its `gold_chunk_id` and verbatim `evidence` substring), and 16
+out-of-library negative probes.
+
+Measured against the live 134,261-chunk index (before and after repairing the
+64,277 unprefixed chunks on PyTorch MPS fp16 so `kp doctor` reports `40/40`
+prefixed and `134,261/134,261` version-stamped):
+
+| Configuration | Mode | Top-5 | Top-10 | MRR@10 | Empty | Answer visible (default MCP) | Answer anywhere | Neg FP | p50 ms |
+|---|---|---|---|---|---|---|---|---|---|
+| **Baseline** (`3e69741`, 47.9% unprefixed, `ef_search=40`, 500ch clip) | `hybrid` | 59.2% | 66.2% | 0.401 | 5/71 | **9/71 (12.7%)** | 49/71 | 0/16 | 13.7 |
+| | `context` | 47.9% | 53.5% | 0.316 | 13/71 | 40/71 (56.3%) | 40/71 | 0/16 | 33.6 |
+| **Step 2–3** *(pre-repair, `DEFAULT_MAX_CHARS=0`, `ef_search=150`, fixed `context`)* | `hybrid` | 57.7% | 66.2% | 0.400 | 5/71 | **49/71 (69.0%)** | 49/71 | 0/16 | 16.6 |
+| | `context` | 56.3% | 62.0% | 0.379 | 7/71 | 46/71 (64.8%) | 46/71 | 0/16 | 13.9 |
+| **Post-repair** *(100% prefixed index, reranker off)* | `hybrid` | 57.7% | 66.2% | **0.446** | **2/71** | **50/71 (70.4%)** | **50/71** | 0/16 | 17.1 |
+| | `context` | **59.2%** | **66.2%** | **0.454** | **2/71** | **50/71 (70.4%)** | **50/71** | 0/16 | **15.1** |
+| **Post-repair + `[reranker]`** *(MPS fp16, `ms-marco-MiniLM-L-6-v2`, `min_score=0.0`, `stage1=0.62`)* | `hybrid` | **66.2%** | **71.8%** | **0.521** | **1/71** | **53/71 (74.6%)** | **53/71** | **0/16** | **148.4** |
+| | `context` | **66.2%** | **71.8%** | **0.521** | **1/71** | **53/71 (74.6%)** | **53/71** | **0/16** | **147.5** |
+
+Title-level `kp eval` (k=5, 59 cases):
+- **Baseline (`2026-10-26`)**: `0.86` semantic (MRR `0.70`) / `0.86` hybrid (MRR `0.68`) / `0.84` context (MRR `0.67`), `0.00` neg FP, context p50 `69 ms`.
+- **Post-repair (reranker off)**: `0.86` semantic (MRR `0.72`) / `0.86` hybrid (MRR `0.69`) / `0.86` context (MRR `0.72`), context p50 `29 ms`. Note: once the second half of the index carries prefixes (+0.040 cosine), the top negative probe reaches `0.723` at `ef_search = 150`, so `config.toml` sets `min_similarity = 0.725` for non-reranker mode.
+- **Post-repair + `[reranker].enabled = true` (MPS fp16, `min_score = 0.0`)**: **`0.88` hybrid (MRR `0.75`)** / **`0.88` context (MRR `0.75`)**, **`0.00` neg FP** (`ml-engineering` `1.00`, `rust` `1.00`, `mobile` `1.00` / MRR `1.00`, `cpp` `0.88`).
+
+Key takeaways:
+1. Dropping the default 500-character MCP clip (`DEFAULT_MAX_CHARS = 0`) raised
+   agent-visible answers from **12.7% → 69.0%** with zero retrieval changes.
+2. Repairing the 64,277 unprefixed chunks lifted non-reranker MRR@10 from
+   **0.401 → 0.446** (`hybrid`) and **0.316 → 0.454** (`context`), and cut
+   empty grounded queries to **2/71**.
+3. Enabling `[reranker]` on Apple Silicon MPS fp16 adds only **~130 ms**
+   (`148 ms` p50 total vs `428 ms` on CPU ONNX), breaks the exact bi-encoder
+   ceiling (**71.8%** top-10, **0.521** MRR@10, **1/71** empty), and stays
+   **0/16** and **0/8** clean on negative probes without depending on the
+   razor-thin `0.725` cosine margin.
+
+Saved passage-level snapshots:
+- Pre-fix baseline: `evals/baselines/passage-baseline-2026-12-07.json`
+- Post-repair baseline (reranker off): `evals/baselines/passage-repaired-2026-12-07.json`
+
 ## Adding cases
+
+For title-level regression cases (`evals/cases/*.jsonl`):
 
 1. Pick a real, recurring question from your ZCode sessions (the eval should
    mirror what agents actually ask).

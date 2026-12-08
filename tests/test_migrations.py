@@ -17,6 +17,7 @@ def test_migrations_dir_points_at_the_sql_files():
         "002_tsvector_column.sql",
         "003_drop_redundant_indexes.sql",
         "004_timestamp_columns.sql",
+        "005_embedding_metadata.sql",
     ]
 
 
@@ -59,6 +60,7 @@ def test_each_shipped_migration_splits_into_the_expected_statements():
         "002_tsvector_column.sql": 2,
         "003_drop_redundant_indexes.sql": 2,
         "004_timestamp_columns.sql": 2,
+        "005_embedding_metadata.sql": 2,
     }
 
 

@@ -96,3 +96,21 @@ def test_blank_query_expands_to_nothing():
 def test_synonym_map_size():
     assert len(_SYNONYM_GROUPS) == 25
     assert len({term for group in _SYNONYM_GROUPS for term in group}) == 93
+
+
+async def test_reranker_sorts_gates_and_limits():
+    from knowledge_palace.config import RerankerConfig
+    from knowledge_palace.retrieval.reranker import CrossEncoderReranker
+
+    class FakeModel:
+        def predict(self, pairs, show_progress_bar=False):
+            assert len(pairs) == 3 and show_progress_bar is False
+            # Second hit scores highest, third falls below min_score=0.0
+            return [0.5, 4.2, -1.5]
+
+    reranker = CrossEncoderReranker(RerankerConfig(enabled=True, min_score=0.0))
+    reranker._model = FakeModel()
+    items = [hit("a", "first"), hit("b", "second"), hit("c", "irrelevant")]
+    out = await reranker.rerank("query", items, limit=5)
+    assert [r.chunk_id for r in out] == ["b", "a"]
+    assert out[0].score == pytest.approx(4.2) and out[1].score == pytest.approx(0.5)

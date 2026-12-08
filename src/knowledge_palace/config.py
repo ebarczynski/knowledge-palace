@@ -54,9 +54,11 @@ class SourceConfig:
 class EmbeddingConfig:
     model: str = "nomic-ai/nomic-embed-text-v1.5"
     provider: str = "auto"
-    batch_size: int = 32
+    # Measured on Apple Silicon CPU ONNX: batch 16 matches batch 32 throughput
+    # (~10.1 vs 10.4 passages/s) while cutting peak RSS from 4.9 GB to 3.5 GB.
+    batch_size: int = 16
     dimensions: int = 768
-    device: str = "cpu"  # "cpu" | "cuda" | "mps"
+    device: str = "cpu"  # "cpu" | "cuda" | "mps" (applies to pytorch backend)
 
 
 @dataclass
@@ -102,12 +104,19 @@ class SearchConfig:
     # 0.718. The repo's own eval set contains in-domain cases at 0.70-0.71 that
     # the floor suppresses -- see evals/README.md before changing this.
     min_similarity: float = 0.72
+    # pgvector HNSW query-time beam width (default in pgvector is 40).
+    # 150 raises ANN-to-exact top-10 overlap from ~87.5% to ~95%+ at ~2 ms cost.
+    ef_search: int = 150
 
     def validate(self) -> None:
         if self.default_mode not in SEARCH_MODES:
             raise ConfigError(f"[search].default_mode must be one of {SEARCH_MODES}, got {self.default_mode!r}")
         if not isinstance(self.default_limit, int) or self.default_limit < 1:
             raise ConfigError(f"[search].default_limit must be a positive integer, got {self.default_limit!r}")
+        if isinstance(self.ef_search, bool) or not isinstance(self.ef_search, int) or not 1 <= self.ef_search <= 1000:
+            raise ConfigError(
+                f"[search].ef_search must be an integer between 1 and 1000, got {self.ef_search!r}"
+            )
         if not _is_finite_number(self.min_similarity) or not -1.0 <= self.min_similarity <= 1.0:
             raise ConfigError(
                 f"[search].min_similarity must be a cosine value in [-1, 1] (<= 0 disables it), "
@@ -117,6 +126,36 @@ class SearchConfig:
             value = getattr(self, name)
             if not _is_finite_number(value) or value < 0:
                 raise ConfigError(f"[search].{name} must be a non-negative number, got {value!r}")
+
+
+@dataclass
+class RerankerConfig:
+    """Optional Stage-2 cross-encoder reranking (disabled by default)."""
+
+    enabled: bool = False
+    model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    device: str = "cpu"  # "cpu" | "cuda" | "mps"
+    candidates: int = 30
+    # Cross-encoder raw logit floor; candidates below this are dropped.
+    # Calibrated per model (ms-marco-MiniLM-L-6-v2 logits typically range -11..+10).
+    min_score: float | None = 0.0
+    # Stage-1 vector similarity floor used when reranking is enabled so slightly
+    # lower-cosine passages can enter the candidate pool for cross-encoder judging.
+    stage1_min_similarity: float = 0.62
+
+    def validate(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ConfigError(f"[reranker].enabled must be a boolean, got {self.enabled!r}")
+        if isinstance(self.candidates, bool) or not isinstance(self.candidates, int) or not 1 <= self.candidates <= 200:
+            raise ConfigError(
+                f"[reranker].candidates must be an integer between 1 and 200, got {self.candidates!r}"
+            )
+        if self.min_score is not None and not _is_finite_number(self.min_score):
+            raise ConfigError(f"[reranker].min_score must be a finite number or null, got {self.min_score!r}")
+        if not _is_finite_number(self.stage1_min_similarity) or not -1.0 <= self.stage1_min_similarity <= 1.0:
+            raise ConfigError(
+                f"[reranker].stage1_min_similarity must be in [-1, 1], got {self.stage1_min_similarity!r}"
+            )
 
 
 @dataclass
@@ -139,11 +178,13 @@ class Config:
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
     chunking: ChunkingConfig = field(default_factory=ChunkingConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
+    reranker: RerankerConfig = field(default_factory=RerankerConfig)
     api: APIConfig = field(default_factory=APIConfig)
 
     def validate(self) -> None:
         self.chunking.validate()
         self.search.validate()
+        self.reranker.validate()
         if not 1 <= self.api.port <= 65535:
             raise ConfigError(f"[api].port must be a valid port, got {self.api.port!r}")
 
@@ -152,7 +193,7 @@ class Config:
         """Load config from a TOML file."""
         raw = toml.load(path)
         config = cls()
-        for section_name in ("database", "calibre", "embedding", "chunking", "search", "api"):
+        for section_name in ("database", "calibre", "embedding", "chunking", "search", "reranker", "api"):
             config._apply(section_name, raw.get(section_name, {}))
         # ``[sources]`` is the documented shape; a legacy ``[sources.directories]``
         # table is still accepted.
